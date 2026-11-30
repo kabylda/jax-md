@@ -776,10 +776,11 @@ class NeighborListTest(test_util.JAXMDTestCase):
     nbrs = neighbor_fn.allocate(R)
     nbrs_none = neighbor_fn.allocate(R, box=None)
     self.assertAllClose(nbrs_none.idx, nbrs.idx)
-    self.assertAllClose(
-      jit(lambda n: n.update(R_new, box=None))(nbrs_none).idx,
-      jit(lambda n: n.update(R_new))(nbrs).idx,
-    )
+    updated = jit(lambda n: n.update(R_new))(nbrs)
+    updated_none = jit(lambda n: n.update(R_new, box=None))(nbrs_none)
+    self.assertFalse(updated_none.did_buffer_overflow)
+    self.assertFalse(np.array_equal(updated_none.idx, nbrs_none.idx))
+    self.assertAllClose(updated_none.idx, updated.idx)
 
 
 if __name__ == '__main__':
