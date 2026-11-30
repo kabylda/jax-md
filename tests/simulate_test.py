@@ -67,32 +67,24 @@ ke_fn = lambda p, m: quantity.kinetic_energy(momentum=p, mass=m)
 kT_fn = lambda p, m: quantity.temperature(momentum=p, mass=m)
 
 
-def _lennard_jones_crystal(dtype, fractional=True, strain_z=1.03):
-  """A 108-atom Lennard-Jones fcc crystal whose box is stretched along z."""
-  cells, a = 3, 1.56
-  basis = onp.array([[0, 0, 0], [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5]])
-  grid = onp.stack(onp.meshgrid(*[onp.arange(cells)] * 3, indexing='ij'), -1)
-  s = ((grid.reshape(-1, 1, 3) + basis[None]) / cells).reshape(-1, 3)
-  box = onp.diag([cells * a, cells * a, cells * a * strain_z])
+def _lennard_jones_crystal(dtype, fractional=True):
+  """A 108-atom Lennard-Jones fcc crystal whose box is stretched 3% along z."""
+  R, box = test_util.make_fcc_fractional(3, 1.56, dtype)
+  box = box.at[2, 2].multiply(1.03)
   displacement, shift = space.periodic_general(
     box, fractional_coordinates=fractional
   )
   E = energy.lennard_jones_pair(displacement, r_onset=1.8, r_cutoff=2.0)
-  R = s if fractional else s @ box.T
-  return E, shift, np.array(R, dtype), np.array(box, dtype)
+  return E, shift, R if fractional else space.transform(box, R), box
 
 
-def _fractional_distance(state_a, state_b, fractional_a, fractional_b):
+def _max_fractional_difference(real, other, other_fractional):
   """Largest difference between two states' positions, modulo the box."""
-
-  def to_fractional(state, fractional):
-    if fractional:
-      return state.position
-    return space.transform(np.linalg.inv(state.box), state.position)
-
-  d = to_fractional(state_a, fractional_a) - to_fractional(
-    state_b, fractional_b
-  )
+  d = space.transform(space.inverse(real.box), real.position)
+  if other_fractional:
+    d = d - other.position
+  else:
+    d = d - space.transform(space.inverse(other.box), other.position)
   return np.max(np.abs(d - np.round(d)))
 
 
@@ -545,7 +537,7 @@ class SimulateTest(test_util.JAXMDTestCase):
     )
 
     self.assertAllClose(flex.box, iso.box, atol=1e-9, rtol=0)
-    self.assertLess(_fractional_distance(flex, iso, False, False), 1e-9)
+    self.assertLess(_max_fractional_difference(flex, iso, False), 1e-9)
     self.assertAllClose(flex.momentum, iso.momentum, atol=1e-9, rtol=0)
 
   def test_npt_nose_hoover_flex_real_matches_fractional(self):
@@ -565,16 +557,16 @@ class SimulateTest(test_util.JAXMDTestCase):
     frac, real = states
 
     self.assertAllClose(real.box, frac.box, atol=1e-9, rtol=0)
-    self.assertLess(_fractional_distance(real, frac, False, True), 1e-9)
+    self.assertLess(_max_fractional_difference(real, frac, True), 1e-9)
     self.assertAllClose(real.momentum, frac.momentum, atol=1e-9, rtol=0)
 
   def test_npt_nose_hoover_flex_rejects_bad_coupling(self):
-    E, shift, R, box = _lennard_jones_crystal(f32)
+    E = lambda R, **kw: np.sum(R * 0)
+    _, shift = space.periodic_general(5.0)
     with self.assertRaisesRegex(ValueError, 'coupling must be'):
       simulate.npt_nose_hoover_flex(E, shift, 0.005, 0.1, 0.1, 'triclinic')
-    _, shift_2d = space.periodic_general(5.0)
     init_fn, _ = simulate.npt_nose_hoover_flex(
-      lambda R, **kw: np.sum(R * 0), shift_2d, 0.005, 0.1, 0.1, 'semi-isotropic'
+      E, shift, 0.005, 0.1, 0.1, 'semi-isotropic'
     )
     with self.assertRaisesRegex(ValueError, 'three dimensions'):
       init_fn(random.PRNGKey(0), np.zeros((4, 2)), 5.0)

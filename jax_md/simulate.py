@@ -1265,7 +1265,7 @@ class NPTNoseHooverFlexState:
 _matmul = functools.partial(jnp.matmul, precision=lax.Precision.HIGHEST)
 
 
-def _phi1_minus_eye(A: Array, order: int = 8) -> Array:
+def _phi1_minus_eye(A: Array) -> Array:
   """`phi1(A) - I`, where `phi1(A) = (expm(A) - I) @ inv(A)`, for a small `A`.
 
   Evaluated as the Taylor series `A / 2! + A^2 / 3! + ...`, which is exact to
@@ -1275,7 +1275,7 @@ def _phi1_minus_eye(A: Array, order: int = 8) -> Array:
   """
   eye = jnp.eye(A.shape[-1], dtype=A.dtype)
   out = eye
-  for k in range(order, 1, -1):
+  for k in range(8, 1, -1):
     out = eye + _matmul(A, out) / (k + 1)
   return _matmul(A, out) / 2
 
@@ -1376,6 +1376,9 @@ def npt_nose_hoover_flex(
   thermostat_kwargs = default_nhc_kwargs(100 * dt, thermostat_kwargs)
   thermostat = nose_hoover_chain(dt, **thermostat_kwargs)
 
+  def box_mass(N: int, kT: ArrayLike, dtype: Any) -> Array:
+    return jnp.array((N + 1) * kT * barostat_kwargs['tau'] ** 2, dtype)
+
   def project(G: Array) -> Array:
     """Projects a matrix onto the box deformations that `coupling` allows."""
     dim = G.shape[0]
@@ -1390,20 +1393,18 @@ def npt_nose_hoover_flex(
     position: Array, box: Array, **kwargs
   ) -> Tuple[Array, Array]:
     eye = jnp.eye(position.shape[1], dtype=position.dtype)
-    if coupling == 'isotropic':
-      # Only the trace is needed: use the scalar strain of `npt_nose_hoover`.
-      eps = jnp.zeros((), dtype=position.dtype)
-      strain = lambda eps: 1 + eps
-    else:
-      eps = jnp.zeros_like(eye)
-      strain = lambda eps: eye + eps
+    # Isotropic coupling uses the scalar strain of `npt_nose_hoover`, which
+    # every energy function supports; only the trace of dU/deps is then known.
+    isotropic = coupling == 'isotropic'
+    eps = jnp.zeros((), position.dtype) if isotropic else jnp.zeros_like(eye)
 
     def U(position: Array, eps: Array) -> Array:
-      return energy_fn(position, box=box, perturbation=strain(eps), **kwargs)
+      strain = 1 + eps if isotropic else eye + eps
+      return energy_fn(position, box=box, perturbation=strain, **kwargs)
 
     dUdR, dUdeps = grad(U, argnums=(0, 1))(position, eps)
-    if coupling == 'isotropic':
-      dUdeps = dUdeps / position.shape[1] * eye
+    if isotropic:
+      return -dUdR, dUdeps / position.shape[1] * eye
     return -dUdR, (dUdeps + dUdeps.T) / 2
 
   def box_force(
@@ -1411,14 +1412,14 @@ def npt_nose_hoover_flex(
     dUdeps: Array,
     momentum: Array,
     mass: Array | float,
+    dof: int,
     pressure: float | Array,
     kT: ArrayLike,
   ) -> Array:
     dim = box.shape[0]
     eye = jnp.eye(dim, dtype=box.dtype)
-    volume = jnp.abs(jnp.linalg.det(box))
+    volume = quantity.volume(dim, box)
     kinetic = _kinetic_tensor(momentum, mass)
-    dof = quantity.count_dof(momentum, fix_center_of_mass)
     G = kinetic - dUdeps + (jnp.trace(kinetic) / dof - pressure * volume) * eye
     if fix_center_of_mass:
       # Integrating out the COM contributes an extra V to the NPT density.
@@ -1463,14 +1464,11 @@ def npt_nose_hoover_flex(
     _kT = kT if 'kT' not in kwargs else kwargs['kT']
 
     box = jnp.asarray(box, dtype=R.dtype)
-    if box.ndim == 0:
+    if box.ndim < 2:
       box = jnp.eye(dim, dtype=R.dtype) * box
-    elif box.ndim == 1:
-      box = jnp.diag(box)
 
     zero = jnp.zeros((), dtype=R.dtype)
     box_momentum = jnp.zeros((dim, dim), dtype=R.dtype)
-    box_mass = (N + 1) * _kT * barostat_kwargs['tau'] ** 2 * jnp.ones_like(zero)
     box_dof = {'isotropic': 1, 'semi-isotropic': 2}.get(
       coupling, dim * (dim + 1) // 2
     )
@@ -1486,7 +1484,7 @@ def npt_nose_hoover_flex(
       mass,
       box,
       box_momentum,
-      box_mass,
+      box_mass(N, _kT, R.dtype),
       dUdeps,
       barostat.initialize(box_dof, zero, _kT),
       thermostat.initialize(dof, zero, _kT),
@@ -1504,10 +1502,8 @@ def npt_nose_hoover_flex(
   def update_box_mass(
     state: NPTNoseHooverFlexState, kT: ArrayLike
   ) -> NPTNoseHooverFlexState:
-    N, _ = state.position.shape
-    dtype = state.position.dtype
-    box_mass = jnp.array((N + 1) * kT * state.barostat.tau**2, dtype)
-    return state.set(box_mass=box_mass)
+    N = state.position.shape[0]
+    return state.set(box_mass=box_mass(N, kT, state.position.dtype))
 
   def inner_step(
     state: NPTNoseHooverFlexState, **kwargs
@@ -1521,7 +1517,7 @@ def npt_nose_hoover_flex(
 
     # The thermostat and barostat only rescale momenta, so the cached `force`
     # and `dUdeps` still belong to the current positions and box.
-    P_b = P_b + dt_2 * box_force(box, state.dUdeps, P, M, _pressure, _kT)
+    P_b = P_b + dt_2 * box_force(box, state.dUdeps, P, M, dof, _pressure, _kT)
     V_b = P_b / M_b
     P = exp_iL2(P, F, V_b, dof)
     if fix_center_of_mass:
@@ -1533,7 +1529,7 @@ def npt_nose_hoover_flex(
     P = exp_iL2(P, F, V_b, dof)
     if fix_center_of_mass:
       P = project_momentum(P, M)
-    P_b = P_b + dt_2 * box_force(box, dUdeps, P, M, _pressure, _kT)
+    P_b = P_b + dt_2 * box_force(box, dUdeps, P, M, dof, _pressure, _kT)
 
     return state.set(
       position=R,
@@ -1594,7 +1590,7 @@ def npt_nose_hoover_flex_invariant(
   Returns:
     The Hamiltonian of the extended NPT dynamics.
   """
-  volume = jnp.abs(jnp.linalg.det(state.box))
+  volume = quantity.volume(state.box.shape[0], state.box)
   PE = energy_fn(state.position, box=state.box, **kwargs)
   E = PE + kinetic_energy(state)
 
@@ -1618,10 +1614,12 @@ def pressure_tensor_flex(state: NPTNoseHooverFlexState) -> Array:
   """The instantaneous pressure tensor of a flexible-cell NPT state.
 
   Computed from the momenta and the cached strain derivative, without another
-  energy evaluation, as `(sum_i p_i p_i^T / m_i - dUdeps) / volume`.
+  energy evaluation, as `(sum_i p_i p_i^T / m_i - dUdeps) / volume`. With
+  isotropic coupling only the trace of `dUdeps` is computed, so the potential
+  part is isotropic.
   """
   kinetic = _kinetic_tensor(state.momentum, state.mass)
-  volume = jnp.abs(jnp.linalg.det(state.box))
+  volume = quantity.volume(state.box.shape[0], state.box)
   return (kinetic - state.dUdeps) / volume
 
 
