@@ -107,17 +107,17 @@ jobs:
         HF_TOKEN: ${{ secrets.HF_TOKEN }}
       run: |
         if [ "${{ matrix.test-suite }}" == "uma" ]; then
-          JAX_ENABLE_X64=1 uv run pytest \
+          JAX_ENABLE_X64=1 uv run --no-sync pytest \
             tests/uma_test.py \
             tests/uma_pretrained_test.py \
             tests/uma_e2e_test.py \
             --cov=jax_md --cov-report=xml --cov-report=term
         elif [ "${{ matrix.test-suite }}" == "mace" ]; then
-          JAX_ENABLE_X64=1 uv run pytest \
+          JAX_ENABLE_X64=1 uv run --no-sync pytest \
             tests/mace_test.py \
             --cov=jax_md --cov-report=xml --cov-report=term
         else
-          JAX_ENABLE_X64=1 uv run pytest tests/${{ matrix.test-suite }}_test.py --cov=jax_md --cov-report=xml --cov-report=term
+          JAX_ENABLE_X64=1 uv run --no-sync pytest tests/${{ matrix.test-suite }}_test.py --cov=jax_md --cov-report=xml --cov-report=term
         fi
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v4
