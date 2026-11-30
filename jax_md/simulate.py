@@ -1280,6 +1280,13 @@ def _phi1_minus_eye(A: Array) -> Array:
   return _matmul(A, out) / 2
 
 
+def _upper_triangular(box: Array) -> Tuple[Array, Array]:
+  """A rotation `Q` and the upper triangular box `Q.T @ box`."""
+  Q, R = jnp.linalg.qr(box)
+  sign = jnp.sign(jnp.diag(R))
+  return Q * sign, R * sign[:, None]
+
+
 def _kinetic_tensor(momentum: Array, mass: Array | float) -> Array:
   """`sum_i p_i p_i^T / m_i`, twice the kinetic energy tensor."""
   return util.high_precision_sum(
@@ -1307,8 +1314,10 @@ def npt_nose_hoover_flex(
   as in `npt_nose_hoover`. The implementation is adapted, with changes, from
   the flexible-cell integrator of Bichelmaier et al. [#bichelmaier2024]_.
   The box evolves as `d box / dt = V_g @ box` with a symmetric box velocity
-  `V_g`, so the box has no rotational degrees of freedom. `coupling` sets
-  which deformations are allowed:
+  `V_g`, so the box has no rotational degrees of freedom. With anisotropic
+  coupling the system is rotated rigidly after each step to keep the box upper
+  triangular, as neighbor lists require. `coupling` sets which deformations
+  are allowed:
 
   - `'anisotropic'`: every symmetric deformation, so each component of the
     pressure tensor is driven to `pressure` separately.
@@ -1376,8 +1385,8 @@ def npt_nose_hoover_flex(
   thermostat_kwargs = default_nhc_kwargs(100 * dt, thermostat_kwargs)
   thermostat = nose_hoover_chain(dt, **thermostat_kwargs)
 
-  def box_mass(N: int, kT: ArrayLike, dtype: Any) -> Array:
-    return jnp.array((N + 1) * kT * barostat_kwargs['tau'] ** 2, dtype)
+  def box_mass(N: int, kT: ArrayLike, tau: float | Array, dtype: Any) -> Array:
+    return jnp.array((N + 1) * kT * tau**2, dtype)
 
   def project(G: Array) -> Array:
     """Projects a matrix onto the box deformations that `coupling` allows."""
@@ -1428,7 +1437,7 @@ def npt_nose_hoover_flex(
 
   def exp_iL1(
     R: Array, velocity: Array, box: Array, V_b: Array, **kwargs
-  ) -> Tuple[Array, Array]:
+  ) -> Tuple[Array, Array, Array | None]:
     # Exact for a fixed box velocity: in physical units the box goes to
     # expm(A) @ box and r to expm(A) r + dt phi1(A) v with A = V_b dt. Given
     # both boxes, shift_fn maps positions affinely from the old box to the
@@ -1436,9 +1445,15 @@ def npt_nose_hoover_flex(
     # dt phi1(-A) v.
     A = V_b * dt
     new_box = box + _matmul(A + _matmul(A, _phi1_minus_eye(A)), box)
+    rotation = None
+    if coupling == 'anisotropic':
+      # Shear tilts the box away from the upper triangular form that neighbor
+      # lists need. Rotate the system rigidly back: the new box is
+      # rotation.T @ new_box, which also rotates real positions via shift_fn.
+      rotation, new_box = _upper_triangular(new_box)
     dR = dt * (velocity + _matmul(velocity, _phi1_minus_eye(-A)))
     R = shift_fn(R, dR, box=box, new_box=new_box, **kwargs)
-    return R, new_box
+    return R, new_box, rotation
 
   def exp_iL2(P: Array, F: Array, V_b: Array, dof: int) -> Array:
     # Exact for a fixed box velocity and force: P -> expm(-A) P +
@@ -1484,7 +1499,7 @@ def npt_nose_hoover_flex(
       mass,
       box,
       box_momentum,
-      box_mass(N, _kT, R.dtype),
+      box_mass(N, _kT, barostat_kwargs['tau'], R.dtype),
       dUdeps,
       barostat.initialize(box_dof, zero, _kT),
       thermostat.initialize(dof, zero, _kT),
@@ -1503,7 +1518,9 @@ def npt_nose_hoover_flex(
     state: NPTNoseHooverFlexState, kT: ArrayLike
   ) -> NPTNoseHooverFlexState:
     N = state.position.shape[0]
-    return state.set(box_mass=box_mass(N, kT, state.position.dtype))
+    return state.set(
+      box_mass=box_mass(N, kT, state.barostat.tau, state.position.dtype)
+    )
 
   def inner_step(
     state: NPTNoseHooverFlexState, **kwargs
@@ -1523,7 +1540,11 @@ def npt_nose_hoover_flex(
     if fix_center_of_mass:
       P = project_momentum(P, M)
 
-    R, box = exp_iL1(R, P / M, box, V_b, **kwargs)
+    R, box, rotation = exp_iL1(R, P / M, box, V_b, **kwargs)
+    if rotation is not None:
+      P = _matmul(P, rotation)
+      P_b = _matmul(rotation.T, _matmul(P_b, rotation))
+      V_b = P_b / M_b
     F, dUdeps = force_stress_fn(R, box, **kwargs)
 
     P = exp_iL2(P, F, V_b, dof)

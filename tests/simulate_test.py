@@ -474,14 +474,18 @@ class SimulateTest(test_util.JAXMDTestCase):
 
     def step(state, _):
       state = apply_fn(state)
-      return state, invariant(state, P, kT)
+      return state, (invariant(state, P, kT), state.box)
 
-    state, H = jit(lambda s: lax.scan(step, s, None, length=4000))(state)
-    F = state.box @ np.linalg.inv(box)
+    state, (H, boxes) = jit(lambda s: lax.scan(step, s, None, length=4000))(
+      state
+    )
+    # Average over the box oscillations.
+    F = np.mean(boxes[2000:], 0) @ np.linalg.inv(box)
 
     tol = 1e-3 if dtype is f32 else 1.2e-4
     self.assertEqual(state.position.dtype, dtype)
     self.assertAllClose(H, H_initial * np.ones_like(H), rtol=tol, atol=tol)
+    self.assertAllClose(state.box, np.triu(state.box))
     if coupling == 'isotropic':
       self.assertAllClose(
         F, F[0, 0] * np.eye(3, dtype=dtype), atol=tol * 1e-2, rtol=0
@@ -512,6 +516,9 @@ class SimulateTest(test_util.JAXMDTestCase):
 
     if coupling == 'anisotropic':
       controlled = [P_xx, P_yy, P_zz]
+      # No shear stress is left either.
+      shear = np.mean(P_t[2000:], 0)[np.triu_indices(3, 1)]
+      self.assertLess(float(np.max(np.abs(shear))), 0.02)
     elif coupling == 'semi-isotropic':
       controlled = [(P_xx + P_yy) / 2, P_zz]
     else:
@@ -1600,6 +1607,7 @@ class CenterOfMassTest(test_util.JAXMDTestCase):
       state, neighbor = advance(state, neighbor)
       kwargs = {'box': state.box} if npt else {}
       self.assertFalse(neighbor.did_buffer_overflow)
+      self.assertFalse(neighbor.malformed_box)
       self.assertAllClose(
         E(state.position, neighbor=neighbor, **kwargs),
         pair(state.position, **kwargs),
