@@ -1301,10 +1301,10 @@ def npt_nose_hoover_flex(
   dt: float | Array,
   pressure: float | Array,
   kT: ArrayLike,
-  coupling: str = 'anisotropic',
   barostat_kwargs: Dict[str, Any] | None = None,
   thermostat_kwargs: Dict[str, Any] | None = None,
   fix_center_of_mass: bool = False,
+  coupling: str = 'anisotropic',
 ) -> Simulator[NPTNoseHooverFlexState]:
   """Simulation in the NPT ensemble with a box that can change shape.
 
@@ -1323,8 +1323,10 @@ def npt_nose_hoover_flex(
   coordinates are in a frame that rotates slightly from step to step.
   ``coupling`` sets which deformations are allowed:
 
-  - ``'anisotropic'``: every symmetric deformation, so each component of the
-    pressure tensor is driven to ``pressure`` separately.
+  - ``'anisotropic'``: every symmetric deformation, so the pressure tensor is
+    driven to ``pressure`` times the identity (no shear stress). Meant for
+    solids: a liquid has no shear stiffness, so its box can drift into
+    strongly tilted shapes.
   - ``'semi-isotropic'``: x and y scale together and z on its own, as for
     membranes normal to z. Three dimensions only.
   - ``'isotropic'``: uniform scaling, as in ``npt_nose_hoover``.
@@ -1347,7 +1349,6 @@ def npt_nose_hoover_flex(
     kT: Floating point number specifying the temperature in units of Boltzmann
       constant. To update the temperature dynamically during a simulation one
       should pass ``kT`` as a keyword argument to the step function.
-    coupling: One of ``'anisotropic'``, ``'semi-isotropic'`` or ``'isotropic'``.
     barostat_kwargs: A dictionary of keyword arguments passed to the barostat
       NHC. Any parameters not set are drawn from a relatively robust default
       set.
@@ -1356,6 +1357,7 @@ def npt_nose_hoover_flex(
       default set.
     fix_center_of_mass: Remove COM momentum without recentering positions, as
       in ``npt_nose_hoover``.
+    coupling: One of ``'anisotropic'``, ``'semi-isotropic'`` or ``'isotropic'``.
 
   Returns:
     See above.
@@ -1554,6 +1556,7 @@ def npt_nose_hoover_flex(
     if rotation is not None:
       P = _matmul(P, rotation)
       P_b = _matmul(rotation.T, _matmul(P_b, rotation))
+      P_b = (P_b + P_b.T) / 2
       V_b = P_b / M_b
     F, dUdeps = force_stress_fn(R, box, **kwargs)
 

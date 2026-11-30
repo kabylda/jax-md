@@ -474,7 +474,7 @@ class SimulateTest(test_util.JAXMDTestCase):
     E, shift, R, box = _lennard_jones_crystal(dtype)
     kT, P = 0.1, 0.1
     init_fn, apply_fn = simulate.npt_nose_hoover_flex(
-      E, shift, 0.005, P, kT, coupling
+      E, shift, 0.005, P, kT, coupling=coupling
     )
     state = init_fn(random.PRNGKey(0), R, box)
     invariant = partial(simulate.npt_nose_hoover_flex_invariant, E)
@@ -511,7 +511,13 @@ class SimulateTest(test_util.JAXMDTestCase):
     E, shift, R, box = _lennard_jones_crystal(f32)
     kT, P, dt = 0.1, 0.1, 0.005
     init_fn, apply_fn = simulate.npt_nose_hoover_flex(
-      E, shift, dt, P, kT, coupling, barostat_kwargs={'tau': 100 * dt}
+      E,
+      shift,
+      dt,
+      P,
+      kT,
+      barostat_kwargs={'tau': 100 * dt},
+      coupling=coupling,
     )
     state = init_fn(random.PRNGKey(0), R, box)
 
@@ -541,7 +547,9 @@ class SimulateTest(test_util.JAXMDTestCase):
     # dt is exact in float32, as npt_nose_hoover casts its half step.
     args = (E, shift, 2.0**-8, 0.1, 0.1)
     init_iso, apply_iso = simulate.npt_nose_hoover(*args)
-    init_flex, apply_flex = simulate.npt_nose_hoover_flex(*args, 'isotropic')
+    init_flex, apply_flex = simulate.npt_nose_hoover_flex(
+      *args, coupling='isotropic'
+    )
     key = random.PRNGKey(0)
     iso = _run(apply_iso, init_iso(key, R, box))
     flex = _run(apply_flex, init_flex(key, R, box))
@@ -563,9 +571,11 @@ class SimulateTest(test_util.JAXMDTestCase):
     E = lambda R, **kw: np.sum(R * 0)
     _, shift = space.periodic_general(5.0)
     with self.assertRaisesRegex(ValueError, 'coupling must be'):
-      simulate.npt_nose_hoover_flex(E, shift, 0.005, 0.1, 0.1, 'triclinic')
+      simulate.npt_nose_hoover_flex(
+        E, shift, 0.005, 0.1, 0.1, coupling='triclinic'
+      )
     init_fn, _ = simulate.npt_nose_hoover_flex(
-      E, shift, 0.005, 0.1, 0.1, 'semi-isotropic'
+      E, shift, 0.005, 0.1, 0.1, coupling='semi-isotropic'
     )
     with self.assertRaisesRegex(ValueError, 'three dimensions'):
       init_fn(random.PRNGKey(0), np.zeros((4, 2)), 5.0)
