@@ -67,6 +67,35 @@ ke_fn = lambda p, m: quantity.kinetic_energy(momentum=p, mass=m)
 kT_fn = lambda p, m: quantity.temperature(momentum=p, mass=m)
 
 
+def _lennard_jones_crystal(dtype, fractional=True, strain_z=1.03):
+  """A 108-atom Lennard-Jones fcc crystal whose box is stretched along z."""
+  cells, a = 3, 1.56
+  basis = onp.array([[0, 0, 0], [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5]])
+  grid = onp.stack(onp.meshgrid(*[onp.arange(cells)] * 3, indexing='ij'), -1)
+  s = ((grid.reshape(-1, 1, 3) + basis[None]) / cells).reshape(-1, 3)
+  box = onp.diag([cells * a, cells * a, cells * a * strain_z])
+  displacement, shift = space.periodic_general(
+    box, fractional_coordinates=fractional
+  )
+  E = energy.lennard_jones_pair(displacement, r_onset=1.8, r_cutoff=2.0)
+  R = s if fractional else s @ box.T
+  return E, shift, np.array(R, dtype), np.array(box, dtype)
+
+
+def _fractional_distance(state_a, state_b, fractional_a, fractional_b):
+  """Largest difference between two states' positions, modulo the box."""
+
+  def to_fractional(state, fractional):
+    if fractional:
+      return state.position
+    return space.transform(np.linalg.inv(state.box), state.position)
+
+  d = to_fractional(state_a, fractional_a) - to_fractional(
+    state_b, fractional_b
+  )
+  return np.max(np.abs(d - np.round(d)))
+
+
 # pylint: disable=invalid-name
 class SimulateTest(test_util.JAXMDTestCase):
   # pylint: disable=g-complex-comprehension
@@ -428,6 +457,125 @@ class SimulateTest(test_util.JAXMDTestCase):
     self.assertEqual(state.position.dtype, dtype)
     self.assertAllClose(Es, E_initial, rtol=tol, atol=tol)
     self.assertAllClose(Ps, P_target, rtol=0.05, atol=0.05)
+
+  @parameterized.named_parameters(
+    test_util.cases_from_list(
+      {
+        'testcase_name': f'_dtype={dtype.__name__}_coupling={coupling}',
+        'dtype': dtype,
+        'coupling': coupling,
+      }
+      for dtype in DTYPE
+      for coupling in ['anisotropic', 'semi-isotropic', 'isotropic']
+    )
+  )
+  def test_npt_nose_hoover_flex_lennard_jones(self, dtype, coupling):
+    """The invariant is conserved and the box deforms only as allowed."""
+    E, shift, R, box = _lennard_jones_crystal(dtype)
+    kT, P = 0.1, 0.1
+    init_fn, apply_fn = simulate.npt_nose_hoover_flex(
+      E, shift, 0.005, P, kT, coupling
+    )
+    state = init_fn(random.PRNGKey(0), R, box)
+    invariant = partial(simulate.npt_nose_hoover_flex_invariant, E)
+    H_initial = invariant(state, P, kT)
+
+    def step(state, _):
+      state = apply_fn(state)
+      return state, invariant(state, P, kT)
+
+    state, H = jit(lambda s: lax.scan(step, s, None, length=4000))(state)
+    F = state.box @ np.linalg.inv(box)
+
+    tol = 1e-3 if dtype is f32 else 1.2e-4
+    self.assertEqual(state.position.dtype, dtype)
+    self.assertAllClose(H, H_initial * np.ones_like(H), rtol=tol, atol=tol)
+    if coupling == 'isotropic':
+      self.assertAllClose(F, F[0, 0] * np.eye(3))
+    elif coupling == 'semi-isotropic':
+      self.assertAllClose(F, np.diag(np.diagonal(F)))
+      self.assertAllClose(F[0, 0], F[1, 1])
+    if coupling != 'isotropic':
+      # The stretched z axis relaxes towards the others.
+      self.assertLess(F[2, 2], F[0, 0] - 0.01)
+
+  @parameterized.parameters('anisotropic', 'semi-isotropic', 'isotropic')
+  def test_npt_nose_hoover_flex_pressure(self, coupling):
+    """The pressure components the coupling controls average to the target."""
+    E, shift, R, box = _lennard_jones_crystal(f32)
+    kT, P, dt = 0.1, 0.1, 0.005
+    init_fn, apply_fn = simulate.npt_nose_hoover_flex(
+      E, shift, dt, P, kT, coupling, barostat_kwargs={'tau': 100 * dt}
+    )
+    state = init_fn(random.PRNGKey(0), R, box)
+
+    def step(state, _):
+      state = apply_fn(state)
+      return state, simulate.pressure_tensor_flex(state)
+
+    _, P_t = jit(lambda s: lax.scan(step, s, None, length=4000))(state)
+    P_xx, P_yy, P_zz = np.mean(np.diagonal(P_t[2000:], axis1=1, axis2=2), 0)
+
+    if coupling == 'anisotropic':
+      controlled = [P_xx, P_yy, P_zz]
+    elif coupling == 'semi-isotropic':
+      controlled = [(P_xx + P_yy) / 2, P_zz]
+    else:
+      controlled = [(P_xx + P_yy + P_zz) / 3]
+    for P_controlled in controlled:
+      self.assertAllClose(P_controlled, P, atol=0.02, rtol=0)
+
+  def test_npt_nose_hoover_flex_isotropic_matches_npt_nose_hoover(self):
+    if not util.x64_enabled():
+      self.skipTest('Needs float64.')
+    E, shift, R, box = _lennard_jones_crystal(f64, fractional=False)
+    kT, P, dt = 0.1, 0.1, 2.0**-8
+    key = random.PRNGKey(0)
+    init_iso, apply_iso = simulate.npt_nose_hoover(E, shift, dt, P, kT)
+    init_flex, apply_flex = simulate.npt_nose_hoover_flex(
+      E, shift, dt, P, kT, 'isotropic'
+    )
+    iso, flex = init_iso(key, R, box), init_flex(key, R, box)
+    run = lambda apply_fn, s: lax.fori_loop(0, 200, lambda i, s: apply_fn(s), s)
+    iso, flex = (
+      jit(run, static_argnums=0)(apply_iso, iso),
+      jit(run, static_argnums=0)(apply_flex, flex),
+    )
+
+    self.assertAllClose(flex.box, iso.box, atol=1e-9, rtol=0)
+    self.assertLess(_fractional_distance(flex, iso, False, False), 1e-9)
+    self.assertAllClose(flex.momentum, iso.momentum, atol=1e-9, rtol=0)
+
+  def test_npt_nose_hoover_flex_real_matches_fractional(self):
+    if not util.x64_enabled():
+      self.skipTest('Needs float64.')
+    kT, P, dt = 0.1, 0.1, 0.005
+    states = []
+    for fractional in (True, False):
+      E, shift, R, box = _lennard_jones_crystal(f64, fractional=fractional)
+      init_fn, apply_fn = simulate.npt_nose_hoover_flex(
+        E, shift, dt, P, kT, barostat_kwargs={'tau': 100 * dt}
+      )
+      state = init_fn(random.PRNGKey(0), R, box)
+      states.append(
+        jit(lambda s: lax.fori_loop(0, 200, lambda i, s: apply_fn(s), s))(state)
+      )
+    frac, real = states
+
+    self.assertAllClose(real.box, frac.box, atol=1e-9, rtol=0)
+    self.assertLess(_fractional_distance(real, frac, False, True), 1e-9)
+    self.assertAllClose(real.momentum, frac.momentum, atol=1e-9, rtol=0)
+
+  def test_npt_nose_hoover_flex_rejects_bad_coupling(self):
+    E, shift, R, box = _lennard_jones_crystal(f32)
+    with self.assertRaisesRegex(ValueError, 'coupling must be'):
+      simulate.npt_nose_hoover_flex(E, shift, 0.005, 0.1, 0.1, 'triclinic')
+    _, shift_2d = space.periodic_general(5.0)
+    init_fn, _ = simulate.npt_nose_hoover_flex(
+      lambda R, **kw: np.sum(R * 0), shift_2d, 0.005, 0.1, 0.1, 'semi-isotropic'
+    )
+    with self.assertRaisesRegex(ValueError, 'three dimensions'):
+      init_fn(random.PRNGKey(0), np.zeros((4, 2)), 5.0)
 
   @parameterized.named_parameters(
     test_util.cases_from_list(
@@ -1396,12 +1544,17 @@ class CenterOfMassTest(test_util.JAXMDTestCase):
     )
 
   @parameterized.parameters(
-    'nve', 'nvt_langevin', 'temp_csvr', 'npt_csvr', 'npt_nose_hoover'
+    'nve',
+    'nvt_langevin',
+    'temp_csvr',
+    'npt_csvr',
+    'npt_nose_hoover',
+    'npt_nose_hoover_flex',
   )
   def test_wrapped_neighbor_list(self, integrator):
     """A close pair across the periodic boundary must survive COM initialization."""
     npt = integrator.startswith('npt')
-    fractional = integrator == 'npt_csvr'
+    fractional = integrator in ('npt_csvr', 'npt_nose_hoover_flex')
     R = np.array([[9.99, 1.0, 1.0], [0.98, 1.0, 1.0], [4.03, 4.0, 4.0]])
     if fractional:
       R /= 10
@@ -1553,14 +1706,14 @@ class CenterOfMassTest(test_util.JAXMDTestCase):
       np.cov(momentum[:, :, 0].T), expected, atol=0.07, rtol=0.04
     )
 
-  @parameterized.product(integrator=['csvr', 'nhc'], dtype=DTYPE)
+  @parameterized.product(integrator=['csvr', 'nhc', 'flex'], dtype=DTYPE)
   def test_npt_invariant(self, integrator, dtype):
     """NPT preserves COM momentum while allowing the usual affine box dilation."""
     R = np.array(
       [[0, 0, 0], [1.3, 0, 0], [0, 1.3, 0], [0, 0, 1.3]], dtype=dtype
     )
     box = dtype(5.0)
-    fractional = integrator == 'csvr'
+    fractional = integrator in ('csvr', 'flex')
     displacement, shift = space.periodic_general(
       box, fractional_coordinates=fractional, wrapped=False
     )
@@ -1579,7 +1732,7 @@ class CenterOfMassTest(test_util.JAXMDTestCase):
         fix_center_of_mass=True,
       )
       invariant = lambda s: s.conserved_quantity
-    else:
+    elif integrator == 'nhc':
       init, step = simulate.npt_nose_hoover(
         E,
         shift,
@@ -1591,6 +1744,20 @@ class CenterOfMassTest(test_util.JAXMDTestCase):
         fix_center_of_mass=True,
       )
       invariant = lambda s: simulate.npt_nose_hoover_invariant(E, s, 0.4, 1.0)
+    else:
+      init, step = simulate.npt_nose_hoover_flex(
+        E,
+        shift,
+        dtype(0.0002),
+        0.4,
+        1.0,
+        thermostat_kwargs={'tau': 0.1},
+        barostat_kwargs={'tau': 1.0},
+        fix_center_of_mass=True,
+      )
+      invariant = lambda s: simulate.npt_nose_hoover_flex_invariant(
+        E, s, 0.4, 1.0
+      )
     state = init(
       random.PRNGKey(4),
       R,
@@ -1621,25 +1788,39 @@ class CenterOfMassTest(test_util.JAXMDTestCase):
     self.assertAllClose(momenta, np.zeros_like(momenta), atol=tol, rtol=0)
     self.assertTrue(np.all(np.isfinite(invariants)))
 
-  @parameterized.parameters('csvr', 'nhc')
+  @parameterized.parameters('csvr', 'nhc', 'flex')
   def test_npt_ideal_gas(self, integrator):
     """For N=4, standard NPT gives p(V) proportional to V**4 * exp(-V)."""
     R = np.zeros((4, 3))
     E = lambda R, **kw: np.sum(R * 0)
     _, shift = space.periodic_general(
-      5 ** (1 / 3), fractional_coordinates=integrator == 'csvr', wrapped=False
+      5 ** (1 / 3),
+      fractional_coordinates=integrator in ('csvr', 'flex'),
+      wrapped=False,
     )
     if integrator == 'csvr':
       init, step = simulate.npt_csvr(
         E, shift, 0.004, 1.0, 1.0, 0.5, 0.1, fix_center_of_mass=True
       )
-    else:
+    elif integrator == 'nhc':
       init, step = simulate.npt_nose_hoover(
         E,
         shift,
         0.004,
         1.0,
         1.0,
+        barostat_kwargs={'tau': 0.5},
+        thermostat_kwargs={'tau': 0.1},
+        fix_center_of_mass=True,
+      )
+    else:
+      init, step = simulate.npt_nose_hoover_flex(
+        E,
+        shift,
+        0.004,
+        1.0,
+        1.0,
+        'isotropic',
         barostat_kwargs={'tau': 0.5},
         thermostat_kwargs={'tau': 0.1},
         fix_center_of_mass=True,
