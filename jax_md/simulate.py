@@ -1318,8 +1318,10 @@ def npt_nose_hoover_flex(
   The box evolves as ``d box / dt = V_g @ box`` with a symmetric box velocity
   ``V_g``, so the box has no rotational degrees of freedom. With anisotropic
   coupling the system is rotated rigidly after each step to keep the box upper
-  triangular, as neighbor lists require. ``coupling`` sets which deformations
-  are allowed:
+  triangular, as neighbor lists require: the box should start upper
+  triangular, ``energy_fn`` must be invariant under rotations, and real
+  coordinates are in a frame that rotates slightly from step to step.
+  ``coupling`` sets which deformations are allowed:
 
   - ``'anisotropic'``: every symmetric deformation, so each component of the
     pressure tensor is driven to ``pressure`` separately.
