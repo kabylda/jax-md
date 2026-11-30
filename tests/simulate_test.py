@@ -491,7 +491,9 @@ class SimulateTest(test_util.JAXMDTestCase):
     self.assertEqual(state.position.dtype, dtype)
     self.assertAllClose(H, H_initial * np.ones_like(H), rtol=tol, atol=tol)
     if coupling == 'isotropic':
-      self.assertAllClose(F, F[0, 0] * np.eye(3))
+      self.assertAllClose(
+        F, F[0, 0] * np.eye(3, dtype=dtype), atol=tol * 1e-2, rtol=0
+      )
     elif coupling == 'semi-isotropic':
       self.assertAllClose(F, np.diag(np.diagonal(F)))
       self.assertAllClose(F[0, 0], F[1, 1])
@@ -523,7 +525,7 @@ class SimulateTest(test_util.JAXMDTestCase):
     else:
       controlled = [(P_xx + P_yy + P_zz) / 3]
     for P_controlled in controlled:
-      self.assertAllClose(P_controlled, P, atol=0.02, rtol=0)
+      self.assertLess(abs(float(P_controlled) - P), 0.02)
 
   def test_npt_nose_hoover_flex_isotropic_matches_npt_nose_hoover(self):
     if not util.x64_enabled():
